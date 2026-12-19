@@ -62,6 +62,7 @@ export function createBoardStore(options: {
 }) {
   const { meta, data, thumbs, journal, now = Date.now, newId = randomBoardId, onCorrupt } = options;
   const boards = new Map<BoardId, BoardMeta>();
+  const journalWrites = new Map<BoardId, symbol>();
   const thumbUrls = new Map<BoardId, string>();
   const listeners = new Set<() => void>();
   let snapshot: BoardsSnapshot = { status: "loading" };
@@ -152,15 +153,22 @@ export function createBoardStore(options: {
    * moves and other incidental saves pass false. A board deleted meanwhile is not resurrected.
    */
   function save(record: BoardData, args: { touched: boolean }): Promise<void> {
+    // A later forced save can replace the journal while this write is queued.
+    const revision = journalWrites.get(record.id);
     return run(async () => {
       const current = boards.get(record.id);
       if (current === undefined) return;
       await data.set(record.id, record);
-      if (!args.touched) return;
-      const next: BoardMeta = { ...current, updatedAt: stamp() };
-      await meta.set(next.id, next);
-      boards.set(next.id, next);
-      publish();
+      if (args.touched) {
+        const next: BoardMeta = { ...current, updatedAt: stamp() };
+        await meta.set(next.id, next);
+        boards.set(next.id, next);
+        publish();
+      }
+      if (revision !== undefined && journalWrites.get(record.id) === revision) {
+        journal?.del(record.id);
+        journalWrites.delete(record.id);
+      }
     });
   }
 
@@ -172,11 +180,12 @@ export function createBoardStore(options: {
     if (journal !== undefined && boards.has(record.id)) {
       try {
         journal.set(record.id, { record, touchedAt: args.touched ? stamp() : null });
+        journalWrites.set(record.id, Symbol());
       } catch {
         // Over quota (large images): the IndexedDB write below is all we have.
       }
     }
-    return save(record, args).finally(() => journal?.del(record.id));
+    return save(record, args);
   }
 
   function rename(id: BoardId, title: string): Promise<void> {
@@ -210,6 +219,7 @@ export function createBoardStore(options: {
       const rawData = BoardDataSchema.safeParse(await data.get(id));
       const rawThumb = BoardThumbSchema.safeParse(await thumbs.get(id));
       await Promise.all([meta.del(id), data.del(id), thumbs.del(id)]);
+      if (journalWrites.delete(id)) journal?.del(id);
       boards.delete(id);
       thumbUrls.delete(id);
       publish();
