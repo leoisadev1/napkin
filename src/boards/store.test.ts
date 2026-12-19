@@ -233,6 +233,126 @@ describe("board store", () => {
     expect(entries.size).toBe(0);
   });
 
+  test("the first forced save leaves the next recovery copy until its write succeeds", async () => {
+    const { store, meta, data, thumbs } = setup();
+    await store.init();
+    const { id } = await store.create();
+    const initial = await store.load(id);
+    const entries = new Map<string, unknown>();
+    const journal = {
+      keys: () => [...entries.keys()],
+      get: (key: string) => entries.get(key),
+      set: (key: string, value: unknown) => entries.set(key, structuredClone(value)),
+      del: (key: string) => entries.delete(key),
+    };
+    let writes = 0;
+    const page = createBoardStore({
+      meta, thumbs, journal,
+      data: {
+        ...data,
+        async set(key, value) {
+          if (++writes === 2) throw new Error("write failed");
+          await data.set(key, value);
+        },
+      },
+    });
+    await page.init();
+    const first = page.saveNow(initial, { touched: false });
+    const second = page.saveNow({ ...initial, memory: { ...EMPTY_MEMORY, suggestions: ["latest"] } }, { touched: false });
+    await first;
+    const pendingRecovery = entries.has(id);
+    await expect(second).rejects.toThrow("write failed");
+    expect(pendingRecovery).toBe(true);
+    const reopened = createBoardStore({ meta, data, thumbs, journal });
+    await reopened.init();
+    expect((await reopened.load(id)).memory.suggestions).toEqual(["latest"]);
+    expect(entries.size).toBe(0);
+  });
+
+  async function sharedBoard() {
+    const { store, meta, data, thumbs } = setup();
+    await store.init();
+    const { id } = await store.create();
+    const initial = await store.load(id);
+    const entries = new Map<string, unknown>();
+    const journal = {
+      keys: () => [...entries.keys()],
+      get: (key: string) => entries.get(key),
+      set: (key: string, value: unknown) => entries.set(key, structuredClone(value)),
+      del: (key: string) => entries.delete(key),
+    };
+    const record = (text: string) => ({ ...initial, memory: { ...EMPTY_MEMORY, suggestions: [text] } });
+    return { storage: { meta, data, thumbs, journal }, entries, id, record };
+  }
+
+  test("queued forced and plain saves leave another tab's newer recovery entry intact", async () => {
+    const { storage, record, id } = await sharedBoard();
+    const first = createBoardStore(storage);
+    const second = createBoardStore({
+      ...storage, data: { ...storage.data, set: async () => { throw new Error("offline"); } },
+    });
+    await first.init();
+    await second.init();
+    const forced = first.saveNow(record("old"), { touched: false });
+    const plain = first.save(record("queued"), { touched: false });
+    await expect(second.saveNow(record("new"), { touched: false })).rejects.toThrow("offline");
+    await Promise.all([forced, plain]);
+    const reopened = createBoardStore(storage);
+    await reopened.init();
+    expect((await reopened.load(id)).memory.suggestions).toEqual(["new"]);
+  });
+
+  test("a swallowed quota failure leaves the original journal eligible for cleanup", async () => {
+    const { storage, entries, record, id } = await sharedBoard();
+    const page = createBoardStore({
+      ...storage,
+      journal: {
+        ...storage.journal,
+        set(key, value) { if (!entries.has(key)) storage.journal.set(key, value); },
+      },
+      meta: { ...storage.meta, set: async () => { throw new Error("interrupted"); } },
+    });
+    await page.init();
+    const first = page.saveNow(record("old"), { touched: false });
+    const second = page.saveNow(record("large"), { touched: true });
+    await first;
+    await expect(second).rejects.toThrow("interrupted");
+    expect(entries.size).toBe(0);
+    const reopened = createBoardStore(storage);
+    await reopened.init();
+    expect((await reopened.load(id)).memory.suggestions).toEqual(["large"]);
+  });
+
+  test("recovery respects a later ordinary save by another tab", async () => {
+    const { storage, record, id } = await sharedBoard();
+    const first = createBoardStore({
+      ...storage, data: { ...storage.data, set: async () => { throw new Error("offline"); } },
+    });
+    const second = createBoardStore(storage);
+    await first.init();
+    await second.init();
+    await expect(first.saveNow(record("old"), { touched: false })).rejects.toThrow("offline");
+    await second.save(record("new"), { touched: false });
+    const reopened = createBoardStore(storage);
+    await reopened.init();
+    expect((await reopened.load(id)).memory.suggestions).toEqual(["new"]);
+  });
+
+  test("metadata retries cannot roll back newer board data", async () => {
+    const { storage, record, id } = await sharedBoard();
+    const page = createBoardStore({
+      ...storage, now: () => 5000,
+      meta: { ...storage.meta, set: async () => { throw new Error("metadata failed"); } },
+    });
+    await page.init();
+    await expect(page.saveNow(record("old"), { touched: true })).rejects.toThrow("metadata failed");
+    await expect(page.save(record("new"), { touched: true })).rejects.toThrow("metadata failed");
+    const reopened = createBoardStore(storage);
+    await reopened.init();
+    expect((await reopened.load(id)).memory.suggestions).toEqual(["new"]);
+    expect(reopened.get(id)?.updatedAt).toBe(5000);
+  });
+
   test("journal entries that do not parse, or name a deleted board, are dropped", async () => {
     const entries = new Map<string, unknown>([
       ["junk", { record: 42, touchedAt: null }],

@@ -25,7 +25,12 @@ export interface Journal {
   del(key: string): void;
 }
 
-const JournalEntry = z.object({ record: z.unknown(), touchedAt: z.number().finite().nullable() });
+const JournalEntry = z.object({
+  revision: z.string().optional(), // Older entries predate revision tracking.
+  record: z.unknown(),
+  touchedAt: z.number().finite().nullable(),
+});
+const DurableRevision = BoardDataSchema.extend({ coversJournal: z.string() });
 
 export type BoardsSnapshot =
   | { status: "loading" }
@@ -105,13 +110,28 @@ export function createBoardStore(options: {
     publish();
   }
 
+  function journalRevision(key: string) {
+    return journal && JournalEntry.safeParse(journal.get(key)).data?.revision;
+  }
+
+  function clearJournal(key: string, revision: string | undefined) {
+    if (journal && journalRevision(key) === revision) journal.del(key);
+  }
+
   /** Moves one journal entry into the main store. Runs inside init's queue slot. */
   async function replay(key: string) {
     const entry = JournalEntry.safeParse(journal?.get(key));
     const record = entry.success ? BoardDataSchema.safeParse(entry.data.record) : null;
     const current = record?.success === true ? boards.get(record.data.id) : undefined;
     if (entry.success && record?.success === true && current !== undefined) {
-      await data.set(current.id, record.data);
+      const { revision } = entry.data;
+      // Data and metadata commit separately. A later save can already cover this
+      // recovery copy even if its metadata write failed or the page closed.
+      const durable = revision === undefined ? undefined : DurableRevision.safeParse(await data.get(current.id)).data;
+      if (journalRevision(key) !== revision) return;
+      if (!durable || durable.id !== current.id || durable.coversJournal !== revision) {
+        await data.set(current.id, record.data);
+      }
       if (entry.data.touchedAt !== null && entry.data.touchedAt > current.updatedAt) {
         const next: BoardMeta = { ...current, updatedAt: entry.data.touchedAt };
         await meta.set(next.id, next);
@@ -120,7 +140,7 @@ export function createBoardStore(options: {
     } else if (!entry.success || record?.success !== true) {
       onCorrupt?.({ store: "journal", key, error: entry.success ? record?.error : entry.error });
     }
-    journal?.del(key);
+    clearJournal(key, entry.data?.revision);
   }
 
   function create(args: { title?: string } = {}): Promise<BoardMeta> {
@@ -152,15 +172,20 @@ export function createBoardStore(options: {
    * moves and other incidental saves pass false. A board deleted meanwhile is not resurrected.
    */
   function save(record: BoardData, args: { touched: boolean }): Promise<void> {
+    // Snapshot the actual shared entry before queuing, including when localStorage
+    // silently rejected a replacement. Never acknowledge a later tab's write.
+    const revision = journalRevision(record.id);
     return run(async () => {
       const current = boards.get(record.id);
       if (current === undefined) return;
-      await data.set(record.id, record);
-      if (!args.touched) return;
-      const next: BoardMeta = { ...current, updatedAt: stamp() };
-      await meta.set(next.id, next);
-      boards.set(next.id, next);
-      publish();
+      await data.set(record.id, revision === undefined ? record : { ...record, coversJournal: revision });
+      if (args.touched) {
+        const next: BoardMeta = { ...current, updatedAt: stamp() };
+        await meta.set(next.id, next);
+        boards.set(next.id, next);
+        publish();
+      }
+      if (revision !== undefined) clearJournal(record.id, revision);
     });
   }
 
@@ -171,12 +196,12 @@ export function createBoardStore(options: {
   function saveNow(record: BoardData, args: { touched: boolean }): Promise<void> {
     if (journal !== undefined && boards.has(record.id)) {
       try {
-        journal.set(record.id, { record, touchedAt: args.touched ? stamp() : null });
+        journal.set(record.id, { revision: crypto.getRandomValues(new Uint32Array(4)).join("-"), record, touchedAt: args.touched ? stamp() : null });
       } catch {
         // Over quota (large images): the IndexedDB write below is all we have.
       }
     }
-    return save(record, args).finally(() => journal?.del(record.id));
+    return save(record, args);
   }
 
   function rename(id: BoardId, title: string): Promise<void> {
@@ -207,9 +232,11 @@ export function createBoardStore(options: {
     return run(async () => {
       const current = boards.get(id);
       if (current === undefined) return null;
+      const revision = journalRevision(id);
       const rawData = BoardDataSchema.safeParse(await data.get(id));
       const rawThumb = BoardThumbSchema.safeParse(await thumbs.get(id));
       await Promise.all([meta.del(id), data.del(id), thumbs.del(id)]);
+      if (revision !== undefined) clearJournal(id, revision);
       boards.delete(id);
       thumbUrls.delete(id);
       publish();
