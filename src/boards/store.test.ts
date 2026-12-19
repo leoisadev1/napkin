@@ -233,6 +233,42 @@ describe("board store", () => {
     expect(entries.size).toBe(0);
   });
 
+  test("the first forced save leaves the next recovery copy until its write succeeds", async () => {
+    const { store, meta, data, thumbs } = setup();
+    await store.init();
+    const { id } = await store.create();
+    const initial = await store.load(id);
+    const entries = new Map<string, unknown>();
+    const journal = {
+      keys: () => [...entries.keys()],
+      get: (key: string) => entries.get(key),
+      set: (key: string, value: unknown) => entries.set(key, structuredClone(value)),
+      del: (key: string) => entries.delete(key),
+    };
+    let writes = 0;
+    const page = createBoardStore({
+      meta, thumbs, journal,
+      data: {
+        ...data,
+        async set(key, value) {
+          if (++writes === 2) throw new Error("write failed");
+          await data.set(key, value);
+        },
+      },
+    });
+    await page.init();
+    const first = page.saveNow(initial, { touched: false });
+    const second = page.saveNow({ ...initial, memory: { ...EMPTY_MEMORY, suggestions: ["latest"] } }, { touched: false });
+    await first;
+    const pendingRecovery = entries.has(id);
+    await expect(second).rejects.toThrow("write failed");
+    expect(pendingRecovery).toBe(true);
+    const reopened = createBoardStore({ meta, data, thumbs, journal });
+    await reopened.init();
+    expect((await reopened.load(id)).memory.suggestions).toEqual(["latest"]);
+    expect(entries.size).toBe(0);
+  });
+
   test("journal entries that do not parse, or name a deleted board, are dropped", async () => {
     const entries = new Map<string, unknown>([
       ["junk", { record: 42, touchedAt: null }],
